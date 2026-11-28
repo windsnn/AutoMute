@@ -4,9 +4,11 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -39,6 +41,7 @@ var (
 	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
 	procGetForegroundWindow      = modUser32.NewProc("GetForegroundWindow")
 	procGetWindowThreadProcId    = modUser32.NewProc("GetWindowThreadProcessId")
+	procEnumChildWindows         = modUser32.NewProc("EnumChildWindows")
 	procPostQuitMessage          = modUser32.NewProc("PostQuitMessage")
 	procGetMessage               = modUser32.NewProc("GetMessageW")
 	procTranslateMessage         = modUser32.NewProc("TranslateMessage")
@@ -81,7 +84,6 @@ var (
 	procProcess32First            = modKernel32.NewProc("Process32FirstW")
 	procProcess32Next             = modKernel32.NewProc("Process32NextW")
 	procCreateMutex               = modKernel32.NewProc("CreateMutexW")
-	procGetLastError              = modKernel32.NewProc("GetLastError")
 
 	// Comdlg32
 	procGetOpenFileName = modComdlg32.NewProc("GetOpenFileNameW")
@@ -97,6 +99,7 @@ var (
 	procCoInitialize   = modOle32.NewProc("CoInitializeEx")
 	procCoCreateInst   = modOle32.NewProc("CoCreateInstance")
 	procCoUninitialize = modOle32.NewProc("CoUninitialize")
+	procCoTaskMemFree  = modOle32.NewProc("CoTaskMemFree")
 )
 
 // Win32 Constants
@@ -171,6 +174,7 @@ const (
 	KEY_WRITE         = 0x20006
 	REG_SZ            = 1
 
+	ERROR_ACCESS_DENIED  = 5
 	ERROR_ALREADY_EXISTS = 183
 
 	OFN_EXPLORER      = 0x00080000
@@ -208,6 +212,7 @@ const (
 	IDC_BTN_REMOVE
 	IDC_BTN_CLEAR
 	IDC_BTN_OPEN_CONFIG
+	IDC_BTN_RESET_AUDIO
 	IDC_CHK_ENABLE
 	IDC_CHK_FADE
 	IDC_CHK_AUTOSTART
@@ -231,6 +236,7 @@ var (
 	IID_IMMDeviceEnumerator   = GUID{210, 100, 86, 169, 20, 150, 53, 79, 167, 70, 222, 141, 182, 54, 23, 230}
 	IID_IAudioSessionManager2 = GUID{160, 153, 170, 119, 214, 27, 79, 72, 139, 199, 44, 101, 76, 154, 155, 111}
 	IID_ISimpleAudioVolume    = GUID{152, 84, 206, 135, 214, 104, 229, 68, 146, 21, 109, 164, 126, 248, 131, 216}
+	IID_IChannelAudioVolume   = GUID{0x61, 0x88, 0x15, 0x1C, 0x33, 0xB5, 0x30, 0x4B, 0xB1, 0xCF, 0xE8, 0x53, 0xE5, 0x1C, 0x59, 0xB8}
 	IID_IAudioSessionControl2 = GUID{136, 255, 183, 191, 57, 114, 201, 79, 143, 162, 7, 201, 80, 190, 156, 109}
 )
 
@@ -331,6 +337,7 @@ type App struct {
 	ignored           map[string]bool
 	currentFg         string
 	externalFg        string // Tracks the most recent non-AutoMute foreground application
+	lastSuggestedFg   string // Tracks last auto-filled text in edtProcess
 	selfName          string // Lowercased name of AutoMute executable
 
 	hwnd   uintptr
@@ -352,11 +359,23 @@ type App struct {
 	// Fade Concurrency State
 	fadeMu  sync.Mutex
 	fadeSeq map[string]uint64
+
+	// Per-session Channel Volume & Fallback Mute State (preserves user's MasterVolume in Windows Mixer)
+	audioOpMu       sync.Mutex
+	volMu           sync.Mutex
+	sessionBases    map[string][]float32
+	sessionProc     map[string]string
+	touchedSessions map[string]string
+	fallbackMuted   map[string]bool
 }
 
 var app = App{
-	fadeSeq: make(map[string]uint64),
-	ignored: make(map[string]bool),
+	fadeSeq:         make(map[string]uint64),
+	ignored:         make(map[string]bool),
+	sessionBases:    make(map[string][]float32),
+	sessionProc:     make(map[string]string),
+	touchedSessions: make(map[string]string),
+	fallbackMuted:   make(map[string]bool),
 }
 
 func callCOM(obj uintptr, index int, args ...uintptr) (uintptr, uintptr, error) {
@@ -517,6 +536,24 @@ func getProcessName(pid uint32) string {
 	return fmt.Sprintf("[elevated:%d]", pid)
 }
 
+var (
+	uwpEnumMu      sync.Mutex
+	uwpEnumHostPid uint32
+	uwpEnumFound   string
+	uwpChildEnumCb = syscall.NewCallback(func(childHwnd uintptr, _ uintptr) uintptr {
+		var childPid uint32
+		procGetWindowThreadProcId.Call(childHwnd, uintptr(unsafe.Pointer(&childPid)))
+		if childPid != 0 && childPid != uwpEnumHostPid {
+			name := getProcessName(childPid)
+			if name != "" && name != "applicationframehost.exe" && !strings.HasPrefix(name, "[") {
+				uwpEnumFound = name
+				return 0
+			}
+		}
+		return 1
+	})
+)
+
 func getForegroundProcess() string {
 	hwnd, _, _ := procGetForegroundWindow.Call()
 	if hwnd == 0 {
@@ -528,6 +565,17 @@ func getForegroundProcess() string {
 		return "automute.exe"
 	}
 	name := getProcessName(pid)
+	if name == "applicationframehost.exe" {
+		uwpEnumMu.Lock()
+		uwpEnumHostPid = pid
+		uwpEnumFound = ""
+		procEnumChildWindows.Call(hwnd, uwpChildEnumCb, 0)
+		found := uwpEnumFound
+		uwpEnumMu.Unlock()
+		if found != "" {
+			name = found
+		}
+	}
 	if isIgnoredExternalApp(name) {
 		return name
 	}
@@ -698,14 +746,72 @@ func (a *App) checkReloadConfig() {
 		return
 	}
 	if !fi.ModTime().Equal(a.lastConfigModTime) {
+		oldManaged := a.managed
 		a.loadConfig()
+		for p := range oldManaged {
+			if !a.managed[p] {
+				a.cancelFade(p)
+				a.setProcessVolume(p, 1.0)
+				a.clearSessionStateForProc(p)
+			}
+		}
 		a.applyMuteState(a.config.Fade)
 		a.refreshListBox()
 	}
 }
 
-// iterateProcessAudioVolumes enumerates WASAPI sessions and invokes fn with ISimpleAudioVolume for matching processes.
-func iterateProcessAudioVolumes(targetProc string, fn func(pVol uintptr)) {
+func readUTF16Ptr(p *uint16) string {
+	if p == nil {
+		return ""
+	}
+	arr := (*[2048]uint16)(unsafe.Pointer(p))
+	n := 0
+	for n < len(arr) && arr[n] != 0 {
+		n++
+	}
+	return syscall.UTF16ToString(arr[:n])
+}
+
+func collectActiveRenderDevices(pEnum uintptr) []uintptr {
+	const (
+		eRender             = 0
+		DEVICE_STATE_ACTIVE = 0x00000001
+	)
+	var devs []uintptr
+	var pCollection uintptr
+	hr, _, _ := callCOM(pEnum, 3, eRender, DEVICE_STATE_ACTIVE, uintptr(unsafe.Pointer(&pCollection)))
+	if int32(hr) >= 0 && pCollection != 0 {
+		var devCount uint32
+		hrCnt, _, _ := callCOM(pCollection, 3, uintptr(unsafe.Pointer(&devCount)))
+		if int32(hrCnt) >= 0 && devCount > 0 {
+			for i := uint32(0); i < devCount; i++ {
+				var pDev uintptr
+				hrItem, _, _ := callCOM(pCollection, 4, uintptr(i), uintptr(unsafe.Pointer(&pDev)))
+				if int32(hrItem) >= 0 && pDev != 0 {
+					devs = append(devs, pDev)
+				}
+			}
+		}
+		callCOM(pCollection, 2)
+	}
+	if len(devs) > 0 {
+		return devs
+	}
+
+	// Fallback to default endpoint if EnumAudioEndpoints returns nothing
+	var pDev uintptr
+	hr, _, _ = callCOM(pEnum, 4, 0, 1, uintptr(unsafe.Pointer(&pDev)))
+	if int32(hr) < 0 || pDev == 0 {
+		hr, _, _ = callCOM(pEnum, 4, 0, 0, uintptr(unsafe.Pointer(&pDev)))
+	}
+	if int32(hr) >= 0 && pDev != 0 {
+		devs = append(devs, pDev)
+	}
+	return devs
+}
+
+// iterateAllAudioSessions enumerates all WASAPI sessions across active render endpoints.
+func iterateAllAudioSessions(fn func(sessionKey string, pid uint32, snap *processSnapshot, pChanVol uintptr, pSimpleVol uintptr)) {
 	var pEnum uintptr
 	hr, _, _ := procCoCreateInst.Call(
 		uintptr(unsafe.Pointer(&CLSID_MMDeviceEnumerator)),
@@ -719,87 +825,452 @@ func iterateProcessAudioVolumes(targetProc string, fn func(pVol uintptr)) {
 	}
 	defer callCOM(pEnum, 2)
 
-	var pDev uintptr
-	hr, _, _ = callCOM(pEnum, 4, 0, 1, uintptr(unsafe.Pointer(&pDev)))
-	if int32(hr) < 0 || pDev == 0 {
-		// Fallback to eConsole (0) if eMultimedia (1) is unavailable
-		hr, _, _ = callCOM(pEnum, 4, 0, 0, uintptr(unsafe.Pointer(&pDev)))
-		if int32(hr) < 0 || pDev == 0 {
-			return
+	devs := collectActiveRenderDevices(pEnum)
+	if len(devs) == 0 {
+		return
+	}
+	defer func() {
+		for _, pDev := range devs {
+			callCOM(pDev, 2)
 		}
-	}
-	defer callCOM(pDev, 2)
-
-	var pMgr uintptr
-	hr, _, _ = callCOM(pDev, 3, uintptr(unsafe.Pointer(&IID_IAudioSessionManager2)), 1, 0, uintptr(unsafe.Pointer(&pMgr)))
-	if int32(hr) < 0 || pMgr == 0 {
-		return
-	}
-	defer callCOM(pMgr, 2)
-
-	var pSessEnum uintptr
-	hr, _, _ = callCOM(pMgr, 5, uintptr(unsafe.Pointer(&pSessEnum)))
-	if int32(hr) < 0 || pSessEnum == 0 {
-		return
-	}
-	defer callCOM(pSessEnum, 2)
-
-	var count int32
-	callCOM(pSessEnum, 3, uintptr(unsafe.Pointer(&count)))
-	if count <= 0 {
-		return
-	}
+	}()
 
 	snap := buildProcessSnapshot()
 
-	for i := int32(0); i < count; i++ {
-		var pSessCtrl uintptr
-		callCOM(pSessEnum, 4, uintptr(i), uintptr(unsafe.Pointer(&pSessCtrl)))
-		if pSessCtrl == 0 {
+	for _, pDev := range devs {
+		var pMgr uintptr
+		hr, _, _ = callCOM(pDev, 3, uintptr(unsafe.Pointer(&IID_IAudioSessionManager2)), 1, 0, uintptr(unsafe.Pointer(&pMgr)))
+		if int32(hr) < 0 || pMgr == 0 {
 			continue
 		}
 
-		var pCtrl2 uintptr
-		hr, _, _ = callCOM(pSessCtrl, 0, uintptr(unsafe.Pointer(&IID_IAudioSessionControl2)), uintptr(unsafe.Pointer(&pCtrl2)))
-		if int32(hr) < 0 || pCtrl2 == 0 {
-			callCOM(pSessCtrl, 2)
+		var pSessEnum uintptr
+		hr, _, _ = callCOM(pMgr, 5, uintptr(unsafe.Pointer(&pSessEnum)))
+		if int32(hr) < 0 || pSessEnum == 0 {
+			callCOM(pMgr, 2)
 			continue
 		}
-		var pid uint32
-		callCOM(pCtrl2, 14, uintptr(unsafe.Pointer(&pid)))
-		callCOM(pCtrl2, 2)
 
-		if snap.isDescendantOf(pid, targetProc) {
-			var pVol uintptr
-			hr, _, _ = callCOM(pSessCtrl, 0, uintptr(unsafe.Pointer(&IID_ISimpleAudioVolume)), uintptr(unsafe.Pointer(&pVol)))
-			if int32(hr) >= 0 && pVol != 0 {
-				fn(pVol)
-				callCOM(pVol, 2)
+		var count int32
+		callCOM(pSessEnum, 3, uintptr(unsafe.Pointer(&count)))
+		for i := int32(0); i < count; i++ {
+			var pSessCtrl uintptr
+			callCOM(pSessEnum, 4, uintptr(i), uintptr(unsafe.Pointer(&pSessCtrl)))
+			if pSessCtrl == 0 {
+				continue
 			}
+
+			var pCtrl2 uintptr
+			hr, _, _ = callCOM(pSessCtrl, 0, uintptr(unsafe.Pointer(&IID_IAudioSessionControl2)), uintptr(unsafe.Pointer(&pCtrl2)))
+			if int32(hr) < 0 || pCtrl2 == 0 {
+				callCOM(pSessCtrl, 2)
+				continue
+			}
+			var pid uint32
+			callCOM(pCtrl2, 14, uintptr(unsafe.Pointer(&pid)))
+
+			var pInstId *uint16
+			var sessionKey string
+			hrInst, _, _ := callCOM(pCtrl2, 13, uintptr(unsafe.Pointer(&pInstId)))
+			if int32(hrInst) >= 0 && pInstId != nil {
+				sessionKey = readUTF16Ptr(pInstId)
+				procCoTaskMemFree.Call(uintptr(unsafe.Pointer(pInstId)))
+			}
+			if sessionKey == "" {
+				sessionKey = fmt.Sprintf("pid:%d", pid)
+			}
+
+			var pChanVol uintptr
+			hrCV, _, _ := callCOM(pSessCtrl, 0, uintptr(unsafe.Pointer(&IID_IChannelAudioVolume)), uintptr(unsafe.Pointer(&pChanVol)))
+			if int32(hrCV) < 0 {
+				pChanVol = 0
+			}
+			var pSimpleVol uintptr
+			hrSV, _, _ := callCOM(pSessCtrl, 0, uintptr(unsafe.Pointer(&IID_ISimpleAudioVolume)), uintptr(unsafe.Pointer(&pSimpleVol)))
+			if int32(hrSV) < 0 {
+				pSimpleVol = 0
+			}
+
+			if pChanVol != 0 || pSimpleVol != 0 {
+				fn(sessionKey, pid, &snap, pChanVol, pSimpleVol)
+			}
+			if pChanVol != 0 {
+				callCOM(pChanVol, 2)
+			}
+			if pSimpleVol != 0 {
+				callCOM(pSimpleVol, 2)
+			}
+
+			callCOM(pCtrl2, 2)
+			callCOM(pSessCtrl, 2)
 		}
-		callCOM(pSessCtrl, 2)
+
+		callCOM(pSessEnum, 2)
+		callCOM(pMgr, 2)
 	}
 }
 
-func (a *App) getProcessVolume(targetProc string) float64 {
-	var vol float64
-	found := false
-	iterateProcessAudioVolumes(targetProc, func(pVol uintptr) {
-		if !found {
-			var curVol float32
-			callCOM(pVol, 4, uintptr(unsafe.Pointer(&curVol)))
-			vol = float64(curVol)
-			found = true
+// iterateProcessAudioSessions enumerates WASAPI sessions across active render endpoints
+// and invokes fn with sessionKey, IChannelAudioVolume, and ISimpleAudioVolume for matching processes.
+func iterateProcessAudioSessions(targetProc string, fn func(sessionKey string, pChanVol uintptr, pSimpleVol uintptr)) {
+	iterateAllAudioSessions(func(sessionKey string, pid uint32, snap *processSnapshot, pChanVol uintptr, pSimpleVol uintptr) {
+		if snap.isDescendantOf(pid, targetProc) {
+			fn(sessionKey, pChanVol, pSimpleVol)
 		}
 	})
-	return vol
+}
+
+// iterateProcessAudioVolumes enumerates WASAPI sessions and invokes fn with ISimpleAudioVolume for matching processes.
+func iterateProcessAudioVolumes(targetProc string, fn func(pVol uintptr)) {
+	iterateProcessAudioSessions(targetProc, func(_ string, _ uintptr, pSimpleVol uintptr) {
+		if pSimpleVol != 0 {
+			fn(pSimpleVol)
+		}
+	})
+}
+
+func readChannelVolumes(pChanVol uintptr) ([]float32, bool) {
+	if pChanVol == 0 {
+		return nil, false
+	}
+	var chCount uint32
+	hr, _, _ := callCOM(pChanVol, 3, uintptr(unsafe.Pointer(&chCount)))
+	if int32(hr) < 0 || chCount == 0 || chCount > 64 {
+		return nil, false
+	}
+	vols := make([]float32, chCount)
+	hr, _, _ = callCOM(pChanVol, 7, uintptr(chCount), uintptr(unsafe.Pointer(&vols[0])))
+	if int32(hr) < 0 {
+		return nil, false
+	}
+	return vols, true
+}
+
+func writeChannelVolumes(pChanVol uintptr, vols []float32) bool {
+	if pChanVol == 0 || len(vols) == 0 {
+		return false
+	}
+	hr, _, _ := callCOM(pChanVol, 6, uintptr(len(vols)), uintptr(unsafe.Pointer(&vols[0])), 0)
+	return int32(hr) >= 0
+}
+
+func readSimpleMute(pSimpleVol uintptr) (bool, bool) {
+	if pSimpleVol == 0 {
+		return false, false
+	}
+	var muted int32
+	hr, _, _ := callCOM(pSimpleVol, 6, uintptr(unsafe.Pointer(&muted)))
+	if int32(hr) < 0 {
+		return false, false
+	}
+	return muted != 0, true
+}
+
+func writeSimpleMute(pSimpleVol uintptr, mute bool) bool {
+	if pSimpleVol == 0 {
+		return false
+	}
+	var val uintptr
+	if mute {
+		val = 1
+	}
+	hr, _, _ := callCOM(pSimpleVol, 5, val, 0)
+	return int32(hr) >= 0
+}
+
+func clampFloat64(v, minV, maxV float64) float64 {
+	if v < minV {
+		return minV
+	}
+	if v > maxV {
+		return maxV
+	}
+	return v
+}
+
+func (a *App) ensureSessionBaseLocked(sessionKey, procName string, currentChannels []float32) []float32 {
+	if a.sessionBases == nil {
+		a.sessionBases = make(map[string][]float32)
+	}
+	if a.sessionProc == nil {
+		a.sessionProc = make(map[string]string)
+	}
+	a.sessionProc[sessionKey] = strings.ToLower(strings.TrimSpace(procName))
+
+	if existing, ok := a.sessionBases[sessionKey]; ok && len(existing) == len(currentChannels) {
+		cp := make([]float32, len(existing))
+		copy(cp, existing)
+		return cp
+	}
+
+	hasNonZero := false
+	for _, v := range currentChannels {
+		if v > 0.001 {
+			hasNonZero = true
+			break
+		}
+	}
+
+	base := make([]float32, len(currentChannels))
+	for i, v := range currentChannels {
+		if hasNonZero {
+			base[i] = float32(clampFloat64(float64(v), 0.0, 1.0))
+		} else {
+			base[i] = 1.0
+		}
+	}
+	a.sessionBases[sessionKey] = base
+
+	cp := make([]float32, len(base))
+	copy(cp, base)
+	return cp
+}
+
+func (a *App) computeCurrentFactor(sessionKey, procName string, currentChannels []float32) float64 {
+	if len(currentChannels) == 0 {
+		return 0.0
+	}
+	a.volMu.Lock()
+	base := a.ensureSessionBaseLocked(sessionKey, procName, currentChannels)
+	a.volMu.Unlock()
+
+	var ratioSum float64
+	var activeCount int
+	for i, b := range base {
+		if b > 0.001 {
+			ratioSum += clampFloat64(float64(currentChannels[i])/float64(b), 0.0, 1.0)
+			activeCount++
+		}
+	}
+	if activeCount == 0 {
+		return 0.0
+	}
+	return clampFloat64(ratioSum/float64(activeCount), 0.0, 1.0)
+}
+
+func (a *App) computeScaledChannels(sessionKey, procName string, currentChannels []float32, factor float64) []float32 {
+	factor = clampFloat64(factor, 0.0, 1.0)
+	a.volMu.Lock()
+	base := a.ensureSessionBaseLocked(sessionKey, procName, currentChannels)
+	a.volMu.Unlock()
+
+	scaled := make([]float32, len(base))
+	for i, b := range base {
+		scaled[i] = float32(clampFloat64(float64(b)*factor, 0.0, 1.0))
+	}
+	return scaled
+}
+
+func (a *App) deleteSessionBase(sessionKey string) {
+	a.volMu.Lock()
+	delete(a.sessionBases, sessionKey)
+	a.volMu.Unlock()
+}
+
+func (a *App) setFallbackMuted(sessionKey, procName string, muted bool) {
+	a.volMu.Lock()
+	if a.fallbackMuted == nil {
+		a.fallbackMuted = make(map[string]bool)
+	}
+	if a.sessionProc == nil {
+		a.sessionProc = make(map[string]string)
+	}
+	a.sessionProc[sessionKey] = strings.ToLower(strings.TrimSpace(procName))
+	if muted {
+		a.fallbackMuted[sessionKey] = true
+	} else {
+		delete(a.fallbackMuted, sessionKey)
+	}
+	a.volMu.Unlock()
+}
+
+func (a *App) isFallbackMuted(sessionKey string) bool {
+	a.volMu.Lock()
+	defer a.volMu.Unlock()
+	return a.fallbackMuted[sessionKey]
+}
+
+func (a *App) setSessionTouched(sessionKey, procName string, touched bool) {
+	lower := strings.ToLower(strings.TrimSpace(procName))
+	a.volMu.Lock()
+	if a.touchedSessions == nil {
+		a.touchedSessions = make(map[string]string)
+	}
+	if touched {
+		a.touchedSessions[sessionKey] = lower
+	} else {
+		delete(a.touchedSessions, sessionKey)
+	}
+	a.volMu.Unlock()
+}
+
+func (a *App) isSessionTouchedForProc(sessionKey, procName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(procName))
+	a.volMu.Lock()
+	p, ok := a.touchedSessions[sessionKey]
+	a.volMu.Unlock()
+	return ok && p == lower
+}
+
+func (a *App) clearSessionStateForProc(procName string) {
+	lower := strings.ToLower(strings.TrimSpace(procName))
+	a.volMu.Lock()
+	for k, p := range a.sessionProc {
+		if p == lower {
+			delete(a.sessionBases, k)
+			delete(a.fallbackMuted, k)
+			delete(a.sessionProc, k)
+		}
+	}
+	for k, p := range a.touchedSessions {
+		if p == lower {
+			delete(a.touchedSessions, k)
+		}
+	}
+	a.volMu.Unlock()
+}
+
+func (a *App) clearAllSessionStates() {
+	a.volMu.Lock()
+	a.sessionBases = make(map[string][]float32)
+	a.sessionProc = make(map[string]string)
+	a.touchedSessions = make(map[string]string)
+	a.fallbackMuted = make(map[string]bool)
+	a.volMu.Unlock()
+}
+
+func (a *App) getProcessVolume(targetProc string) float64 {
+	var maxFactor float64
+	found := false
+	iterateProcessAudioSessions(targetProc, func(sessionKey string, pChanVol uintptr, pSimpleVol uintptr) {
+		if curCh, ok := readChannelVolumes(pChanVol); ok {
+			factor := a.computeCurrentFactor(sessionKey, targetProc, curCh)
+			if !found || factor > maxFactor {
+				maxFactor = factor
+				found = true
+			}
+			return
+		}
+		// Fallback if IChannelAudioVolume is unavailable
+		if pSimpleVol != 0 {
+			factor := 1.0
+			if a.isFallbackMuted(sessionKey) {
+				factor = 0.0
+			} else if muted, ok := readSimpleMute(pSimpleVol); ok && muted {
+				factor = 0.0
+			}
+			if !found || factor > maxFactor {
+				maxFactor = factor
+				found = true
+			}
+		}
+	})
+	return maxFactor
+}
+
+func (a *App) setProcessVolumeUnsafe(targetProc string, targetVol float64) {
+	targetVol = clampFloat64(targetVol, 0.0, 1.0)
+	iterateAllAudioSessions(func(sessionKey string, pid uint32, snap *processSnapshot, pChanVol uintptr, pSimpleVol uintptr) {
+		// Match both active process tree and any orphaned child sessions previously muted by AutoMute
+		if !snap.isDescendantOf(pid, targetProc) && !a.isSessionTouchedForProc(sessionKey, targetProc) {
+			return
+		}
+
+		if curCh, ok := readChannelVolumes(pChanVol); ok {
+			scaled := a.computeScaledChannels(sessionKey, targetProc, curCh, targetVol)
+			if writeChannelVolumes(pChanVol, scaled) {
+				if targetVol > 0.001 && a.isFallbackMuted(sessionKey) {
+					if writeSimpleMute(pSimpleVol, false) {
+						a.setFallbackMuted(sessionKey, targetProc, false)
+					}
+				}
+				if targetVol >= 0.999 {
+					a.deleteSessionBase(sessionKey)
+					a.setSessionTouched(sessionKey, targetProc, false)
+				} else {
+					a.setSessionTouched(sessionKey, targetProc, true)
+				}
+				return
+			}
+		}
+
+		// Fallback to ISimpleAudioVolume::SetMute without touching user's MasterVolume slider
+		if pSimpleVol != 0 {
+			if targetVol <= 0.001 {
+				if muted, ok := readSimpleMute(pSimpleVol); !ok || !muted {
+					if writeSimpleMute(pSimpleVol, true) {
+						a.setFallbackMuted(sessionKey, targetProc, true)
+						a.setSessionTouched(sessionKey, targetProc, true)
+					}
+				}
+			} else if a.isFallbackMuted(sessionKey) {
+				if writeSimpleMute(pSimpleVol, false) {
+					a.setFallbackMuted(sessionKey, targetProc, false)
+					a.setSessionTouched(sessionKey, targetProc, false)
+				}
+			}
+		}
+	})
 }
 
 func (a *App) setProcessVolume(targetProc string, targetVol float64) {
-	bits := uintptr(math.Float32bits(float32(targetVol)))
-	iterateProcessAudioVolumes(targetProc, func(pVol uintptr) {
-		callCOM(pVol, 3, bits, 0)
+	a.audioOpMu.Lock()
+	defer a.audioOpMu.Unlock()
+	a.setProcessVolumeUnsafe(targetProc, targetVol)
+}
+
+// setProcessVolumeIfSeq atomically verifies fadeSeq under audioOpMu so a cancelled fade goroutine
+// can never overwrite a subsequent foreground restore or removal.
+func (a *App) setProcessVolumeIfSeq(targetProc string, targetVol float64, expectedSeq uint64) bool {
+	a.audioOpMu.Lock()
+	defer a.audioOpMu.Unlock()
+
+	a.fadeMu.Lock()
+	valid := a.fadeSeq != nil && a.fadeSeq[targetProc] == expectedSeq
+	a.fadeMu.Unlock()
+	if !valid {
+		return false
+	}
+
+	a.setProcessVolumeUnsafe(targetProc, targetVol)
+	return true
+}
+
+// resetAllChannelVolumes resets the hidden IChannelAudioVolume layer to 1.0 on all active audio
+// sessions without altering the user's ISimpleAudioVolume master sliders in Windows Mixer.
+func (a *App) resetAllChannelVolumes() int {
+	a.cancelAllFades()
+	a.audioOpMu.Lock()
+	defer a.audioOpMu.Unlock()
+
+	resetCount := 0
+	iterateAllAudioSessions(func(sessionKey string, _ uint32, _ *processSnapshot, pChanVol uintptr, pSimpleVol uintptr) {
+		touched := false
+		if pChanVol != 0 {
+			var chCount uint32
+			hr, _, _ := callCOM(pChanVol, 3, uintptr(unsafe.Pointer(&chCount)))
+			if int32(hr) >= 0 && chCount > 0 && chCount <= 64 {
+				ones := make([]float32, chCount)
+				for i := range ones {
+					ones[i] = 1.0
+				}
+				if writeChannelVolumes(pChanVol, ones) {
+					touched = true
+				}
+			}
+		}
+		if pSimpleVol != 0 && a.isFallbackMuted(sessionKey) {
+			if writeSimpleMute(pSimpleVol, false) {
+				touched = true
+			}
+		}
+		if touched {
+			resetCount++
+		}
 	})
+
+	a.clearAllSessionStates()
+	return resetCount
 }
 
 // smoothStep computes the smoothstep S-curve transition between 0.0 and 1.0.
@@ -862,7 +1333,7 @@ func (a *App) fadeProcess(proc string, targetVol float64, duration time.Duration
 
 		startVol := a.getProcessVolume(proc)
 		if math.Abs(startVol-targetVol) < 0.001 {
-			a.setProcessVolume(proc, targetVol)
+			a.setProcessVolumeIfSeq(proc, targetVol, curSeq)
 			return
 		}
 
@@ -873,13 +1344,6 @@ func (a *App) fadeProcess(proc string, targetVol float64, duration time.Duration
 		for i := 1; i <= steps; i++ {
 			time.Sleep(stepDur)
 
-			a.fadeMu.Lock()
-			if a.fadeSeq[proc] != curSeq {
-				a.fadeMu.Unlock()
-				return // Superseded by a newer focus switch or cancellation
-			}
-			a.fadeMu.Unlock()
-
 			t := float64(i) / float64(steps)
 			vol := startVol + (targetVol-startVol)*smoothStep(t)
 			if vol < 0.0 {
@@ -887,16 +1351,12 @@ func (a *App) fadeProcess(proc string, targetVol float64, duration time.Duration
 			} else if vol > 1.0 {
 				vol = 1.0
 			}
-			a.setProcessVolume(proc, vol)
+			if !a.setProcessVolumeIfSeq(proc, vol, curSeq) {
+				return // Superseded by a newer focus switch or cancellation
+			}
 		}
 
-		a.fadeMu.Lock()
-		if a.fadeSeq[proc] != curSeq {
-			a.fadeMu.Unlock()
-			return
-		}
-		a.fadeMu.Unlock()
-		a.setProcessVolume(proc, targetVol)
+		a.setProcessVolumeIfSeq(proc, targetVol, curSeq)
 	}()
 }
 
@@ -904,12 +1364,15 @@ func (a *App) restoreAllManaged() {
 	a.cancelAllFades()
 	for p := range a.managed {
 		a.setProcessVolume(p, 1.0)
+		a.clearSessionStateForProc(p)
 	}
 }
 
 func (a *App) applyMuteState(useFade bool) {
 	if !a.config.Enabled {
 		a.restoreAllManaged()
+		a.updateAddFgButton()
+		a.updateStatusText()
 		return
 	}
 
@@ -928,6 +1391,8 @@ func (a *App) applyMuteState(useFade bool) {
 			a.setProcessVolume(p, targetVol)
 		}
 	}
+	a.updateAddFgButton()
+	a.updateStatusText()
 }
 
 func isIgnoredExternalApp(name string) bool {
@@ -960,42 +1425,57 @@ func isIgnoredExternalApp(name string) bool {
 	return false
 }
 
-func (a *App) onForegroundChanged(fgProc string) {
-	if !a.config.Enabled {
+func (a *App) syncEditProcessWithExternalFg(fgProc string) {
+	if a.edtProcess == 0 {
+		return
+	}
+	var curBuf [256]uint16
+	procGetWindowText.Call(a.edtProcess, uintptr(unsafe.Pointer(&curBuf[0])), 256)
+	curText := strings.TrimSpace(syscall.UTF16ToString(curBuf[:]))
+
+	isAutoText := curText == "" ||
+		(a.lastSuggestedFg != "" && strings.EqualFold(curText, a.lastSuggestedFg)) ||
+		(a.externalFg != "" && strings.EqualFold(curText, a.externalFg))
+	if !isAutoText {
 		return
 	}
 
+	if a.managed[fgProc] {
+		if curText != "" {
+			procSetWindowText.Call(a.edtProcess, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(""))))
+		}
+		a.lastSuggestedFg = ""
+	} else {
+		if !strings.EqualFold(curText, fgProc) {
+			procSetWindowText.Call(a.edtProcess, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(fgProc))))
+		}
+		a.lastSuggestedFg = fgProc
+	}
+}
+
+func (a *App) onForegroundChanged(fgProc string) {
 	fgProc = strings.ToLower(strings.TrimSpace(fgProc))
 	if fgProc == "" {
 		return
 	}
 
 	if !isIgnoredExternalApp(fgProc) {
+		a.syncEditProcessWithExternalFg(fgProc)
 		a.externalFg = fgProc
 		a.updateAddFgButton()
-		if a.edtProcess != 0 {
-			var curBuf [256]uint16
-			procGetWindowText.Call(a.edtProcess, uintptr(unsafe.Pointer(&curBuf[0])), 256)
-			curText := strings.TrimSpace(syscall.UTF16ToString(curBuf[:]))
-			if a.managed[fgProc] {
-				// If the foreground app is already managed, clear it from edtProcess so we don't duplicate
-				if strings.EqualFold(curText, fgProc) {
-					procSetWindowText.Call(a.edtProcess, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(""))))
-				}
-			} else {
-				// Suggest unmanaged foreground app if the box is empty or was previous foreground
-				if curText == "" || strings.EqualFold(curText, a.currentFg) {
-					procSetWindowText.Call(a.edtProcess, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(fgProc))))
-				}
-			}
-		}
 	}
 
 	if fgProc == a.currentFg {
+		a.updateStatusText()
 		return
 	}
 	prev := a.currentFg
 	a.currentFg = fgProc
+	a.updateStatusText()
+
+	if !a.config.Enabled {
+		return
+	}
 
 	fadeDuration := 1000 * time.Millisecond
 
@@ -1018,40 +1498,22 @@ func (a *App) onForegroundChanged(fgProc string) {
 			a.setProcessVolume(fgProc, 1.0)
 		}
 	}
-
-	a.updateStatusText()
 }
 
 func (a *App) updateStatusText() {
-	if a.lblStatus == 0 {
-		return
-	}
-	status := "运行中"
-	if !a.config.Enabled {
-		status = "已暂停静音"
-	}
-	target := a.externalFg
-	if target == "" {
-		target = "无 (切到目标软件后再切回即可识别)"
-	} else if a.managed[target] {
-		target = target + " [已在静音列表中]"
-	} else {
-		target = target + " [未接管，可点击一键添加]"
-	}
-	txt := fmt.Sprintf("状态: %s  |  捕获的目标软件: %s  |  已接管: %d 个", status, target, len(a.managed))
-	procSetWindowText.Call(a.lblStatus, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(txt))))
+	// Status bar removed for a cleaner UI; kept as no-op for existing call sites.
 }
 
 func (a *App) updateAddFgButton() {
 	if a.btnAddFg == 0 {
 		return
 	}
-	label := "+ 一键添加识别到的应用 (切换到目标软件后再切回即可识别)"
+	label := "点击目标窗口即可自动捕获"
 	if a.externalFg != "" {
 		if a.managed[a.externalFg] {
-			label = fmt.Sprintf("✓ 已在静音列表中: %s (点击取消接管)", a.externalFg)
+			label = fmt.Sprintf("已添加: %s（点击移除）", a.externalFg)
 		} else {
-			label = fmt.Sprintf("+ 一键添加并静音: %s [未接管，点击添加]", a.externalFg)
+			label = fmt.Sprintf("添加当前窗口: %s", a.externalFg)
 		}
 	}
 	procSetWindowText.Call(a.btnAddFg, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(label))))
@@ -1078,7 +1540,7 @@ func (a *App) refreshListBox() {
 	procSendMessage.Call(a.chkFade, BM_SETCHECK, boolToCheck(a.config.Fade), 0)
 	procSendMessage.Call(a.chkAuto, BM_SETCHECK, boolToCheck(isAutostartEnabled()), 0)
 	if a.lblCount != 0 {
-		txt := fmt.Sprintf("已配置: %d 个应用", len(procs))
+		txt := fmt.Sprintf("共 %d 项", len(procs))
 		procSetWindowText.Call(a.lblCount, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(txt))))
 	}
 	a.updateStatusText()
@@ -1142,6 +1604,76 @@ func browseExe(hwnd uintptr) string {
 	return ""
 }
 
+func formatQuotedArg(path string) string {
+	return fmt.Sprintf("\"%s\"", strings.TrimSpace(path))
+}
+
+func resolveNotepadCommand(localAppData string, lstatFn func(string) (os.FileInfo, error)) string {
+	localAppData = strings.TrimSpace(localAppData)
+	if localAppData != "" && lstatFn != nil {
+		win11Notepad := filepath.Join(localAppData, "Microsoft", "WindowsApps", "notepad.exe")
+		if _, err := lstatFn(win11Notepad); err == nil {
+			return win11Notepad
+		}
+	}
+	return "notepad.exe"
+}
+
+func resolveClassicNotepadCommand(winDir string, statFn func(string) (os.FileInfo, error)) string {
+	winDir = strings.TrimSpace(winDir)
+	if winDir != "" && statFn != nil {
+		sysNotepad := filepath.Join(winDir, "System32", "notepad.exe")
+		if _, err := statFn(sysNotepad); err == nil {
+			return sysNotepad
+		}
+	}
+	return "notepad.exe"
+}
+
+func (a *App) openConfigFile(hwnd uintptr) {
+	cfgAbs, err := filepath.Abs(a.configPath)
+	if err != nil || cfgAbs == "" {
+		cfgAbs = a.configPath
+	}
+	if _, err := os.Stat(cfgAbs); os.IsNotExist(err) {
+		a.saveConfig()
+	}
+	if _, err := os.Stat(cfgAbs); err != nil {
+		msg := fmt.Sprintf("打不开配置文件：\n%s\n(%v)", cfgAbs, err)
+		procMessageBox.Call(
+			hwnd,
+			uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(msg))),
+			uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("提示"))),
+			uintptr(MB_OK|MB_ICONWARNING),
+		)
+		return
+	}
+
+	// Use CreateProcess (via exec.Command) instead of ShellExecuteW because ShellExecuteW
+	// returns SE_ERR_ACCESSDENIED (5) on WindowsApps App Execution Aliases.
+	notepadCmd := resolveNotepadCommand(os.Getenv("LOCALAPPDATA"), os.Lstat)
+	cmd := exec.Command(notepadCmd, cfgAbs)
+	startErr := cmd.Start()
+	if startErr != nil && notepadCmd != "notepad.exe" {
+		fallbackCmd := resolveClassicNotepadCommand(os.Getenv("WINDIR"), os.Stat)
+		cmd = exec.Command(fallbackCmd, cfgAbs)
+		startErr = cmd.Start()
+	}
+	if startErr != nil {
+		msg := fmt.Sprintf("打不开配置文件：\n%s\n(%v)", cfgAbs, startErr)
+		procMessageBox.Call(
+			hwnd,
+			uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(msg))),
+			uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("提示"))),
+			uintptr(MB_OK|MB_ICONWARNING),
+		)
+		return
+	}
+	go func(c *exec.Cmd) {
+		_ = c.Wait()
+	}(cmd)
+}
+
 func (a *App) exit() {
 	if a.exited {
 		return
@@ -1192,11 +1724,9 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 
 	case WM_TIMER:
 		if wParam == IDT_FOCUS_TIMER {
-			if app.config.Enabled {
-				fg := getForegroundProcess()
-				if fg != "" && fg != app.currentFg {
-					app.onForegroundChanged(fg)
-				}
+			fg := getForegroundProcess()
+			if fg != "" && fg != app.currentFg {
+				app.onForegroundChanged(fg)
 			}
 		}
 		return 0
@@ -1259,11 +1789,11 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 		case IDC_BTN_ADDFG:
 			if app.externalFg != "" && !isIgnoredExternalApp(app.externalFg) {
 				if app.managed[app.externalFg] {
-					msg := fmt.Sprintf("确定要取消接管并从静音列表中移除该进程吗？\n\n进程: %s", app.externalFg)
+					msg := fmt.Sprintf("确定要移除 \"%s\" 吗？\n移除后将恢复其声音。", app.externalFg)
 					ret, _, _ := procMessageBox.Call(
 						hwnd,
 						uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(msg))),
-						uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("确认取消接管"))),
+						uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("确认"))),
 						uintptr(MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2),
 					)
 					if ret != uintptr(IDYES) {
@@ -1273,6 +1803,7 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 					delete(app.managed, app.externalFg)
 					app.saveConfig()
 					app.setProcessVolume(app.externalFg, 1.0)
+					app.clearSessionStateForProc(app.externalFg)
 					app.refreshListBox()
 				} else {
 					app.managed[app.externalFg] = true
@@ -1312,11 +1843,11 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 			if pName == "" {
 				return 0
 			}
-			msg := fmt.Sprintf("确定要从自动静音列表中移除该进程吗？\n\n进程: %s", pName)
+			msg := fmt.Sprintf("确定要移除 \"%s\" 吗？\n移除后将恢复其声音。", pName)
 			ret, _, _ := procMessageBox.Call(
 				hwnd,
 				uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(msg))),
-				uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("确认移除进程"))),
+				uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("确认"))),
 				uintptr(MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2),
 			)
 			if ret == uintptr(IDYES) {
@@ -1324,6 +1855,7 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 				delete(app.managed, pName)
 				app.saveConfig()
 				app.setProcessVolume(pName, 1.0)
+				app.clearSessionStateForProc(pName)
 				app.refreshListBox()
 			}
 
@@ -1338,11 +1870,11 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 				)
 				return 0
 			}
-			msg := fmt.Sprintf("确定要清空所有已配置的自动静音进程吗？\n\n此操作将移除全部 %d 个进程，并恢复它们的系统音量。", count)
+			msg := fmt.Sprintf("确定要清空全部 %d 项吗？\n清空后将恢复对应程序声音。", count)
 			ret, _, _ := procMessageBox.Call(
 				hwnd,
 				uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(msg))),
-				uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("确认清空列表"))),
+				uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("确认"))),
 				uintptr(MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2),
 			)
 			if ret == uintptr(IDYES) {
@@ -1353,18 +1885,25 @@ func wndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 			}
 
 		case IDC_BTN_OPEN_CONFIG:
-			cfgAbs, _ := filepath.Abs(app.configPath)
-			if _, err := os.Stat(cfgAbs); os.IsNotExist(err) {
-				app.saveConfig()
-			}
-			procShellExecute.Call(
-				0,
-				uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("open"))),
-				uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("notepad.exe"))),
-				uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(cfgAbs))),
-				0,
-				1,
+			app.openConfigFile(hwnd)
+
+		case IDC_BTN_RESET_AUDIO:
+			confirmMsg := "若程序在移除或关闭后仍无法发声，可使用此功能恢复所有程序的音量状态。\n\n确定要继续吗？"
+			ret, _, _ := procMessageBox.Call(
+				hwnd,
+				uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(confirmMsg))),
+				uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("重置声音"))),
+				uintptr(MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2),
 			)
+			if ret == uintptr(IDYES) {
+				app.resetAllChannelVolumes()
+				procMessageBox.Call(
+					hwnd,
+					uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("已重置全部程序声音。"))),
+					uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("提示"))),
+					uintptr(MB_OK|MB_ICONINFORMATION),
+				)
+			}
 
 		case IDC_CHK_ENABLE:
 			app.config.Enabled = !app.config.Enabled
@@ -1437,20 +1976,20 @@ func showTrayMenu(hwnd uintptr) {
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	procAppendMenu.Call(hMenu, MF_STRING, uintptr(IDM_TRAY_SHOW), uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("打开主界面"))))
+	procAppendMenu.Call(hMenu, MF_STRING, uintptr(IDM_TRAY_SHOW), uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("打开主窗口"))))
 	procAppendMenu.Call(hMenu, MF_SEPARATOR, 0, 0)
 
 	toggleFlags := uintptr(MF_STRING)
 	if app.config.Enabled {
 		toggleFlags |= MF_CHECKED
 	}
-	procAppendMenu.Call(hMenu, toggleFlags, uintptr(IDM_TRAY_TOGGLE), uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("启用后台静音"))))
+	procAppendMenu.Call(hMenu, toggleFlags, uintptr(IDM_TRAY_TOGGLE), uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("启用自动静音"))))
 
 	fadeFlags := uintptr(MF_STRING)
 	if app.config.Fade {
 		fadeFlags |= MF_CHECKED
 	}
-	procAppendMenu.Call(hMenu, fadeFlags, uintptr(IDM_TRAY_FADE), uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("平滑淡入淡出 (1.0s)"))))
+	procAppendMenu.Call(hMenu, fadeFlags, uintptr(IDM_TRAY_FADE), uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("淡入淡出 (1.0s)"))))
 
 	autoFlags := uintptr(MF_STRING)
 	if isAutostartEnabled() {
@@ -1459,7 +1998,7 @@ func showTrayMenu(hwnd uintptr) {
 	procAppendMenu.Call(hMenu, autoFlags, uintptr(IDM_TRAY_AUTOSTART), uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("开机自启动"))))
 
 	procAppendMenu.Call(hMenu, MF_SEPARATOR, 0, 0)
-	procAppendMenu.Call(hMenu, MF_STRING, uintptr(IDM_TRAY_EXIT), uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("退出 AutoMute"))))
+	procAppendMenu.Call(hMenu, MF_STRING, uintptr(IDM_TRAY_EXIT), uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("退出"))))
 
 	procSetForegroundWindow.Call(hwnd)
 	procTrackPopupMenu.Call(hMenu, TPM_BOTTOMALIGN|TPM_RIGHTALIGN, uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
@@ -1551,16 +2090,24 @@ func main() {
 	procCoInitialize.Call(0, 2)
 	defer procCoUninitialize.Call()
 
-	// 3. Single Instance Check
+	// 3. Single Instance Check (read err directly from Call; separate GetLastError() is unreliable in Go)
 	className := syscall.StringToUTF16Ptr("AutoMuteMainWndClass")
 	mutexName := syscall.StringToUTF16Ptr("Local\\AutoMute_SingleInstance_Mutex")
-	hMutex, _, _ := procCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(mutexName)))
-	lastErr, _, _ := procGetLastError.Call()
-	if lastErr == ERROR_ALREADY_EXISTS {
-		existingWnd, _, _ := procFindWindow.Call(uintptr(unsafe.Pointer(className)), 0)
-		if existingWnd != 0 && !shouldStartMinimized(os.Args[1:]) {
-			procShowWindow.Call(existingWnd, 9) // SW_RESTORE
-			procSetForegroundWindow.Call(existingWnd)
+	hMutex, _, callErr := procCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(mutexName)))
+	alreadyRunning := errors.Is(callErr, syscall.Errno(ERROR_ALREADY_EXISTS)) ||
+		errors.Is(callErr, syscall.Errno(ERROR_ACCESS_DENIED)) ||
+		hMutex == 0
+	if alreadyRunning {
+		if hMutex != 0 {
+			procCloseHandle.Call(hMutex)
+		}
+		if !shouldStartMinimized(os.Args[1:]) {
+			existingWnd, _, _ := procFindWindow.Call(uintptr(unsafe.Pointer(className)), 0)
+			if existingWnd != 0 {
+				procShowWindow.Call(existingWnd, SW_SHOW)
+				procShowWindow.Call(existingWnd, 9) // SW_RESTORE
+				procSetForegroundWindow.Call(existingWnd)
+			}
 		}
 		return
 	}
@@ -1621,7 +2168,7 @@ func main() {
 	hwnd, _, _ := procCreateWindowEx.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
-		uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("AutoMute - 后台静音管理器"))),
+		uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("AutoMute"))),
 		WS_OVERLAPPEDWINDOW&^(WS_THICKFRAME|WS_MAXIMIZEBOX),
 		uintptr(xPos), uintptr(yPos), uintptr(winWidth), uintptr(winHeight),
 		0, 0, hInstance, 0,
@@ -1640,36 +2187,36 @@ func main() {
 		hFont, _, _ = procGetStockObject.Call(17)
 	}
 
-	// 7. Create UI Controls
-	// Top Section: Process Whitelist & Management Toolbar
-	createControl("STATIC", "已配置的后台自动静音进程列表 (白名单):", 0, 20, 14, 370, 18, 0, hwnd, hInstance, hFont)
+	// 7. Create UI Controls (Standard Concise Layout)
+	createControl("STATIC", "静音列表", 0, 20, 14, 260, 18, 0, hwnd, hInstance, hFont)
+	app.lblCount = createControl("STATIC", "共 0 项", SS_RIGHT, 290, 14, 100, 18, IDC_LBL_COUNT, hwnd, hInstance, hFont)
 
-	// Process ListBox
+	// Process ListBox (y=36..188)
 	app.lstManaged = createControl("LISTBOX", "", WS_BORDER|WS_VSCROLL|LBS_NOTIFY, 20, 36, 370, 152, IDC_LST_MANAGED, hwnd, hInstance, hFont)
 
-	// List Action Buttons Column (aligned with right edge at x=524)
-	createControl("BUTTON", "- 移除选中", BS_PUSHBUTTON, 404, 36, 120, 28, IDC_BTN_REMOVE, hwnd, hInstance, hFont)
-	createControl("BUTTON", "清空列表", BS_PUSHBUTTON, 404, 72, 120, 28, IDC_BTN_CLEAR, hwnd, hInstance, hFont)
-	createControl("BUTTON", "打开配置文件", BS_PUSHBUTTON, 404, 108, 120, 28, IDC_BTN_OPEN_CONFIG, hwnd, hInstance, hFont)
-	app.lblCount = createControl("STATIC", "已配置: 0 个应用", SS_CENTER, 404, 156, 120, 20, IDC_LBL_COUNT, hwnd, hInstance, hFont)
+	// List Action Buttons Column (aligned with ListBox top=36 & bottom=188)
+	createControl("BUTTON", "移除选中", BS_PUSHBUTTON, 404, 36, 120, 32, IDC_BTN_REMOVE, hwnd, hInstance, hFont)
+	createControl("BUTTON", "清空列表", BS_PUSHBUTTON, 404, 76, 120, 32, IDC_BTN_CLEAR, hwnd, hInstance, hFont)
+	createControl("BUTTON", "打开配置文件", BS_PUSHBUTTON, 404, 116, 120, 32, IDC_BTN_OPEN_CONFIG, hwnd, hInstance, hFont)
+	createControl("BUTTON", "重置声音", BS_PUSHBUTTON, 404, 156, 120, 32, IDC_BTN_RESET_AUDIO, hwnd, hInstance, hFont)
 
 	// Middle Section: Add Application
-	createControl("STATIC", "添加进程:", 0, 20, 208, 65, 20, 0, hwnd, hInstance, hFont)
+	createControl("STATIC", "添加进程", 0, 20, 208, 65, 20, 0, hwnd, hInstance, hFont)
 	app.edtProcess = createControl("EDIT", "", WS_BORDER|ES_AUTOHSCROLL, 88, 204, 216, 26, IDC_EDT_PROCESS, hwnd, hInstance, hFont)
-	createControl("BUTTON", "浏览 exe...", BS_PUSHBUTTON, 314, 203, 82, 28, IDC_BTN_BROWSE, hwnd, hInstance, hFont)
-	createControl("BUTTON", "+ 手动添加", BS_PUSHBUTTON, 404, 203, 120, 28, IDC_BTN_ADD, hwnd, hInstance, hFont)
+	createControl("BUTTON", "浏览...", BS_PUSHBUTTON, 314, 203, 82, 28, IDC_BTN_BROWSE, hwnd, hInstance, hFont)
+	createControl("BUTTON", "添加", BS_PUSHBUTTON, 404, 203, 120, 28, IDC_BTN_ADD, hwnd, hInstance, hFont)
 
 	// Foreground Quick-Add Banner Button
-	app.btnAddFg = createControl("BUTTON", "+ 一键添加前台应用", BS_PUSHBUTTON, 20, 241, 504, 32, IDC_BTN_ADDFG, hwnd, hInstance, hFont)
+	app.btnAddFg = createControl("BUTTON", "点击目标窗口即可自动捕获", BS_PUSHBUTTON, 20, 241, 504, 32, IDC_BTN_ADDFG, hwnd, hInstance, hFont)
 
 	// Bottom Section: Global Options Checkboxes
-	app.chkEnable = createControl("BUTTON", "启用后台自动静音", BS_AUTOCHECKBOX, 20, 289, 155, 24, IDC_CHK_ENABLE, hwnd, hInstance, hFont)
-	app.chkFade = createControl("BUTTON", "平滑淡入淡出 (1.0s)", BS_AUTOCHECKBOX, 185, 289, 175, 24, IDC_CHK_FADE, hwnd, hInstance, hFont)
+	app.chkEnable = createControl("BUTTON", "启用自动静音", BS_AUTOCHECKBOX, 20, 289, 155, 24, IDC_CHK_ENABLE, hwnd, hInstance, hFont)
+	app.chkFade = createControl("BUTTON", "淡入淡出 (1.0s)", BS_AUTOCHECKBOX, 185, 289, 175, 24, IDC_CHK_FADE, hwnd, hInstance, hFont)
 	app.chkAuto = createControl("BUTTON", "开机自启动", BS_AUTOCHECKBOX, 370, 289, 154, 24, IDC_CHK_AUTOSTART, hwnd, hInstance, hFont)
 
-	// Status & Tip
-	app.lblStatus = createControl("STATIC", "状态: 初始化中...", 0, 20, 325, 504, 20, IDC_LBL_STATUS, hwnd, hInstance, hFont)
-	createControl("STATIC", "提示: 点击右上角 [X] 关闭按钮将最小化到右下角托盘并在后台静默工作", 0, 20, 351, 504, 20, 0, hwnd, hInstance, hFont)
+	// Usage Tips
+	createControl("STATIC", "操作：切到目标软件窗口后点击上方按钮添加，或直接输入进程名添加。", 0, 20, 325, 504, 18, 0, hwnd, hInstance, hFont)
+	createControl("STATIC", "提示：关闭窗口将最小化至系统托盘后台运行，右键托盘图标可退出。", 0, 20, 349, 504, 18, 0, hwnd, hInstance, hFont)
 
 	// 8. Setup System Tray Icon
 	app.nid = NOTIFYICONDATAW{
@@ -1680,7 +2227,7 @@ func main() {
 		UCallbackMessage: WM_TRAYICON,
 		HIcon:            hIcon,
 	}
-	copy(app.nid.SzTip[:], syscall.StringToUTF16("AutoMute - 后台静音管理器 (双击打开)"))
+	copy(app.nid.SzTip[:], syscall.StringToUTF16("AutoMute"))
 	procShellNotifyIcon.Call(NIM_ADD, uintptr(unsafe.Pointer(&app.nid)))
 
 	// 9. Hook Windows EVENT_SYSTEM_FOREGROUND
@@ -1699,6 +2246,7 @@ func main() {
 	initFg := getForegroundProcess()
 	app.currentFg = initFg
 	if !isIgnoredExternalApp(initFg) {
+		app.syncEditProcessWithExternalFg(initFg)
 		app.externalFg = initFg
 	}
 	app.applyMuteState(false)

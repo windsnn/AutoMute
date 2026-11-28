@@ -13,3 +13,7 @@ settings.json
 .idea/
 *.tmp
 .agents/
+
+# Tests
+*_test.go
+
